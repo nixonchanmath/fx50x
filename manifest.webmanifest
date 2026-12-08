@@ -1,0 +1,23 @@
+{
+  "name": "FX Calculator Preview",
+  "short_name": "FX50X",
+  "id": "/fx50x/",
+  "start_url": "/fx50x/",
+  "scope": "/fx50x/",
+  "display": "standalone",
+  "background_color": "#20242b",
+  "theme_color": "#20242b",
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
