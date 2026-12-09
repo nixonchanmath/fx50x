@@ -19,8 +19,8 @@
 // feedback form, so a tester's report can be matched to the build they ran.
 // Bump MINOR when a mode lands (BASE / SD / REG / FMLA) or something as big
 // as swapping out the whole display font; PATCH for fixes.
-const VERSION = '0.12.0';
-const BUILD_DATE = '2026-12-08';
+const VERSION = '0.12.1';
+const BUILD_DATE = '2026-12-09';
 // build.mjs replaces this one declaration when producing the 3650 build.
 const MODEL = '3650PII';
 
@@ -4141,13 +4141,14 @@ function teach_eventToChord(e) {
 }
 
 function teach_readPrefs() {
-  const def = { teach: false, proj: false, pure: false, sound: false, theme: 'dark', acClear: false };
+  const def = { teach: false, proj: false, pure: false, sound: false, theme: 'dark', acClear: false, scale: 1 };
   try {
     if (typeof localStorage === 'undefined') return def;
     const raw = localStorage.getItem(teach_PREFS_KEY);
     if (!raw) return def;
     const p = JSON.parse(raw);
     if (!p || typeof p !== 'object') return def;
+    const sc = Number(p.scale);
     return {
       teach: !!p.teach,
       proj: !!p.proj,
@@ -4155,6 +4156,7 @@ function teach_readPrefs() {
       sound: !!p.sound,
       theme: p.theme === 'light' ? 'light' : 'dark',
       acClear: !!p.acClear,
+      scale: (sc === 1.15 || sc === 1.3) ? sc : 1,
     };
   } catch {
     return def;
@@ -4302,11 +4304,13 @@ function initTeach(opts = {}) {
   const btnStudio = mkBtn('程式工作室', 'tpill', 't-studio');
   btnStudio.setAttribute('aria-controls', 'editor');
   btnStudio.setAttribute('aria-expanded', 'false');
+  const btnSync = mkBtn('私密同步', 'tpill', 't-sync');
+  const btnScale = mkBtn('放大 100%', 'tpill', 't-scale');
   const btnKeymap = mkBtn('自訂按鍵', 'tpill', 't-keymap');
   const btnSound = mkBtn('按鍵聲', 'tpill', 't-sound');
   const btnTheme = mkBtn('淺色畫布', 'tpill', 't-theme');
   const btnPure = mkBtn('純淨模式', 'tpill', 't-pure');
-  for (const b of [btnTeach, btnProj, btnStudio, btnKeymap, btnSound, btnTheme, btnPure]) {
+  for (const b of [btnTeach, btnProj, btnStudio, btnSync, btnScale, btnKeymap, btnSound, btnTheme, btnPure]) {
     tbar.appendChild(b);
   }
 
@@ -4586,6 +4590,8 @@ function initTeach(opts = {}) {
     btnSound.classList.toggle('on', !!prefs.sound);
     btnTheme.classList.toggle('on', prefs.theme === 'light');
     btnTheme.textContent = prefs.theme === 'light' ? '工程網格' : '淺色畫布';
+    btnScale.classList.toggle('on', prefs.scale > 1);
+    btnScale.textContent = `放大 ${Math.round((prefs.scale || 1) * 100)}%`;
     btnPure.classList.toggle('on', !!prefs.pure);
     tpanel.classList.toggle('on', !!(prefs.teach || prefs.proj));
     projWrap.hidden = !prefs.proj;
@@ -4647,6 +4653,14 @@ function initTeach(opts = {}) {
   btnTeach.onclick = () => { prefs.teach = !prefs.teach; applyPrefs(); renderTrail(); sync(); };
   btnProj.onclick = () => { prefs.proj = !prefs.proj; applyPrefs(); renderTrail(); sync(); };
   btnStudio.onclick = () => { if (typeof opts.onToggleEditor === 'function') opts.onToggleEditor(); };
+  btnSync.onclick = () => { if (typeof opts.onOpenSync === 'function') opts.onOpenSync(); };
+  btnScale.onclick = () => {
+    const steps = [1, 1.15, 1.3];
+    const idx = steps.indexOf(prefs.scale);
+    prefs.scale = steps[(idx + 1) % steps.length];
+    applyPrefs();
+    if (typeof opts.onScaleChange === 'function') opts.onScaleChange(prefs.scale);
+  };
   btnSound.onclick = () => { prefs.sound = !prefs.sound; applyPrefs(); sync(); };
   btnTheme.onclick = () => { prefs.theme = prefs.theme === 'light' ? 'dark' : 'light'; applyPrefs(); sync(); };
   btnPure.onclick = () => { prefs.pure = !prefs.pure; applyPrefs(); sync(); };
@@ -4844,6 +4858,632 @@ function initTeach(opts = {}) {
   };
 }
 
+// fx-50FH II / fx-3650P II — Private Program Sync
+// 1. Multi-user Cloud Login Sync (Supabase Auth + PostgREST RLS table `user_programs`)
+// 2. Zero-account AES-256-GCM Password-Encrypted Vault Link / Sync Code (Web Crypto API)
+// Zero external dependencies, zero regex lookbehinds, 100% offline-safe when unused.
+
+const sync_CFG_KEY = 'fx50.cloud.cfg.v1';
+const sync_AUTH_KEY = 'fx50.cloud.auth.v1';
+// Optional pre-configured Supabase project (leave empty to configure in UI)
+const sync_DEFAULT_URL = '';
+const sync_DEFAULT_KEY = '';
+
+const SYNC_CSS = `
+#syncmodal{position:fixed;inset:0;z-index:70;background:#0009;display:flex;align-items:center;justify-content:center;padding:16px}
+#syncmodal[hidden]{display:none}
+.sync-card{width:min(480px,100%);max-height:90vh;overflow-y:auto;background:#282d35;border:1px solid #454d59;border-radius:14px;
+ padding:16px;color:#e5eaf0;font:13px/1.5 "Helvetica Neue",Arial,"PingFang HK","Microsoft JhengHei",sans-serif;box-shadow:0 18px 44px #000a}
+.sync-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
+.sync-hd h4{margin:0;font:700 15px/1.2 inherit;color:#f2b134}
+.sync-tabs{display:flex;gap:6px;margin-bottom:12px}
+.sync-tab{flex:1;padding:7px 10px;border-radius:8px;border:1px solid #48515e;background:#323842;color:#cbd5e1;
+ font:600 12px/1.2 inherit;cursor:pointer;touch-action:manipulation}
+.sync-tab.on{background:#2563eb;border-color:#3b82f6;color:#fff}
+.sync-sec{background:#1f242b;border:1px solid #3c434e;border-radius:10px;padding:11px 12px;margin-bottom:10px}
+.sync-sec h5{margin:0 0 6px;font:700 13px/1.3 inherit;color:#e2e8f0}
+.sync-sec p{margin:0 0 8px;font-size:12px;color:#9aa6b5}
+.sync-row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.sync-in{flex:1;min-width:150px;padding:8px 10px;border-radius:7px;border:1px solid #4d5664;background:#161a20;color:#f1f5f9;font:13px/1.3 inherit}
+.sync-ta{width:100%;min-height:66px;padding:8px 10px;border-radius:7px;border:1px solid #4d5664;background:#161a20;color:#f1f5f9;
+ font:12px/1.4 "SF Mono",Menlo,Consolas,monospace;resize:vertical;margin-bottom:8px}
+.sync-btn{appearance:none;border:1px solid #4b5563;background:#333a44;color:#eef2f7;border-radius:7px;padding:7px 12px;
+ font:600 12px/1.2 inherit;cursor:pointer;touch-action:manipulation}
+.sync-btn:hover:not(:disabled){background:#414a57}
+.sync-btn.pri{background:#2563eb;border-color:#3b82f6;color:#fff}
+.sync-btn.pri:hover:not(:disabled){background:#1d4ed8}
+.sync-btn.ok{background:#16a34a;border-color:#22c55e;color:#fff}
+.sync-btn:disabled{opacity:.45;cursor:not-allowed}
+.sync-msg{margin-top:6px;padding:7px 9px;border-radius:7px;font:12px/1.45 inherit;display:none}
+.sync-msg.on{display:block}
+.sync-msg.ok{background:#143322;border:1px solid #227044;color:#86efac}
+.sync-msg.err{background:#471f24;border:1px solid #7f2f38;color:#fca5a5}
+.sync-msg.info{background:#1d2e40;border:1px solid #2d4e70;color:#bae6fd}
+.sync-det{margin-bottom:10px}
+.sync-det summary{cursor:pointer;font:600 12px/1.4 inherit;color:#93c5fd;margin-bottom:6px}
+.sync-badge{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;background:#143322;
+ border:1px solid #227044;color:#86efac;font:600 12px/1.2 inherit;margin-bottom:8px}
+body.theme-light .sync-card{background:#ffffff;border-color:#cfd8e3;color:#1b2533}
+body.theme-light .sync-hd h4{color:#b45309}
+body.theme-light .sync-tab{background:#f1f5f9;border-color:#cbd5e1;color:#334155}
+body.theme-light .sync-tab.on{background:#2563eb;border-color:#2563eb;color:#ffffff}
+body.theme-light .sync-sec{background:#f8fafc;border-color:#d7e0ea}
+body.theme-light .sync-sec h5{color:#0f172a}
+body.theme-light .sync-sec p{color:#475569}
+body.theme-light .sync-in,body.theme-light .sync-ta{background:#ffffff;border-color:#cbd5e1;color:#0f172a}
+body.theme-light .sync-btn{background:#f1f5f9;border-color:#cbd5e1;color:#1e293b}
+body.theme-light .sync-btn.pri{background:#2563eb;border-color:#2563eb;color:#ffffff}
+body.theme-light .sync-btn.ok{background:#16a34a;border-color:#15803d;color:#ffffff}
+body.theme-light .sync-det summary{color:#1d4ed8}
+body.theme-light .sync-msg.ok{background:#ecfdf5;border-color:#86efac;color:#166534}
+body.theme-light .sync-msg.err{background:#fef2f2;border-color:#fca5a5;color:#991b1b}
+body.theme-light .sync-msg.info{background:#eff6ff;border-color:#93c5fd;color:#1e40af}
+body.theme-light .sync-badge{background:#ecfdf5;border-color:#86efac;color:#166534}
+`;
+
+// ------------------------------------------------ Base64URL & WebCrypto Vault
+function sync_b64uEncode(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const b64 = typeof btoa === 'function' ? btoa(bin) : Buffer.from(bytes).toString('base64');
+  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function sync_b64uDecode(str) {
+  const pad = str.length % 4 === 0 ? '' : '='.repeat(4 - (str.length % 4));
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + pad;
+  if (typeof atob === 'function') {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(b64, 'base64'));
+}
+
+async function sync_deriveKey(passphrase, salt, usages) {
+  const c = globalThis.crypto;
+  if (!c || !c.subtle) throw new Error('此瀏覽器不支援加密同步（需要 HTTPS 或 localhost）');
+  const enc = new TextEncoder();
+  const baseKey = await c.subtle.importKey('raw', enc.encode(passphrase), 'PBKDF2', false, ['deriveKey']);
+  return c.subtle.deriveKey(
+    { name: 'PBKDF2', salt, iterations: 100000, hash: 'SHA-256' },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    usages
+  );
+}
+
+/** Encrypt P1-P4 payload with user passphrase into URL-safe `FXV1.<base64url>` code. */
+async function encryptVault(payload, passphrase) {
+  const pass = String(passphrase || '').trim();
+  if (pass.length < 4) throw new Error('密碼最少 4 個字元');
+  if (!payload || !Array.isArray(payload.progs) || payload.progs.length !== 4) {
+    throw new Error('程式資料格式不正確');
+  }
+  const c = globalThis.crypto;
+  if (!c || !c.subtle) throw new Error('此瀏覽器不支援加密同步（需要 HTTPS 或 localhost）');
+  const salt = c.getRandomValues(new Uint8Array(16));
+  const iv = c.getRandomValues(new Uint8Array(12));
+  const key = await sync_deriveKey(pass, salt, ['encrypt']);
+  const clean = {
+    fx: payload.fx || '50FHII',
+    progs: payload.progs.map(p => String(p || '')),
+    pmodes: Array.isArray(payload.pmodes) && payload.pmodes.length === 4
+      ? payload.pmodes.map(m => String(m || 'COMP'))
+      : ['COMP', 'COMP', 'COMP', 'COMP'],
+    updatedAt: payload.updatedAt || new Date().toISOString(),
+  };
+  const pt = new TextEncoder().encode(JSON.stringify(clean));
+  const ct = new Uint8Array(await c.subtle.encrypt({ name: 'AES-GCM', iv }, key, pt));
+  const packed = new Uint8Array(1 + 16 + 12 + ct.length);
+  packed[0] = 1;
+  packed.set(salt, 1);
+  packed.set(iv, 17);
+  packed.set(ct, 29);
+  return 'FXV1.' + sync_b64uEncode(packed);
+}
+
+/** Extract `FXV1.<code...>` from a URL hash like `#vault=FXV1...`. */
+function extractVaultFromHash(hash) {
+  const m = /vault=(FXV1\.[A-Za-z0-9_-]+)/.exec(String(hash || ''));
+  return m ? m[1] : null;
+}
+
+/** Decrypt raw `FXV1...` code or full URL containing `#vault=FXV1...`. */
+async function decryptVault(input, passphrase) {
+  const pass = String(passphrase || '').trim();
+  if (!pass) throw new Error('請輸入密碼');
+  const m = /(FXV1\.[A-Za-z0-9_-]+)/.exec(String(input || '').trim());
+  if (!m) throw new Error('密碼錯誤或同步碼已損毀');
+  try {
+    const packed = sync_b64uDecode(m[1].slice(5));
+    if (packed.length < 1 + 16 + 12 + 16 || packed[0] !== 1) throw new Error('bad');
+    const salt = packed.slice(1, 17);
+    const iv = packed.slice(17, 29);
+    const ct = packed.slice(29);
+    const key = await sync_deriveKey(pass, salt, ['decrypt']);
+    const pt = await globalThis.crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ct);
+    const data = JSON.parse(new TextDecoder().decode(pt));
+    if (!data || !Array.isArray(data.progs) || data.progs.length !== 4
+        || !Array.isArray(data.pmodes) || data.pmodes.length !== 4) {
+      throw new Error('bad');
+    }
+    return data;
+  } catch {
+    throw new Error('密碼錯誤或同步碼已損毀');
+  }
+}
+
+// ------------------------------------------------ Supabase Cloud Sync Client
+function sync_readJson(store, key, fallback) {
+  try {
+    const raw = store && typeof store.getItem === 'function' ? store.getItem(key) : null;
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function sync_writeJson(store, key, val) {
+  try {
+    if (!store) return;
+    if (val === null) {
+      if (typeof store.removeItem === 'function') store.removeItem(key);
+      else if (typeof store.setItem === 'function') store.setItem(key, '');
+      return;
+    }
+    if (typeof store.setItem === 'function') store.setItem(key, JSON.stringify(val));
+  } catch { /* ignore storage errors */ }
+}
+
+function createCloudSyncClient(storage, fetchImpl) {
+  const store = storage === undefined
+    ? (typeof localStorage !== 'undefined' ? localStorage : null)
+    : storage;
+  const doFetch = (...args) => {
+    const fn = fetchImpl || globalThis.fetch;
+    if (typeof fn !== 'function') throw new Error('此環境不支援網路請求');
+    return fn(...args);
+  };
+
+  let cfg = sync_readJson(store, sync_CFG_KEY, {
+    url: sync_DEFAULT_URL,
+    anonKey: sync_DEFAULT_KEY,
+    autoSync: true,
+  });
+  let session = sync_readJson(store, sync_AUTH_KEY, null);
+  if (session && !session.accessToken) session = null;
+
+  const requireCfg = () => {
+    const url = String(cfg.url || '').trim().replace(/\/+$/, '');
+    const anonKey = String(cfg.anonKey || '').trim();
+    if (!url || !anonKey) throw new Error('請先填入 Supabase Project URL 同 Anon Key（詳見 SUPABASE-SETUP.md）');
+    return { url, anonKey };
+  };
+
+  const requireSession = () => {
+    if (!session || !session.accessToken || !session.userId) throw new Error('請先登入帳戶');
+    return session;
+  };
+
+  const parseErr = async (res, fallback) => {
+    try {
+      const j = await res.json();
+      return j.error_description || j.msg || j.message || j.error || fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  return {
+    getConfig() {
+      return {
+        url: String(cfg.url || ''),
+        anonKey: String(cfg.anonKey || ''),
+        autoSync: cfg.autoSync !== false,
+      };
+    },
+    setConfig(next) {
+      cfg = {
+        url: String(next?.url ?? cfg.url ?? '').trim().replace(/\/+$/, ''),
+        anonKey: String(next?.anonKey ?? cfg.anonKey ?? '').trim(),
+        autoSync: next?.autoSync !== undefined ? !!next.autoSync : cfg.autoSync !== false,
+      };
+      sync_writeJson(store, sync_CFG_KEY, cfg);
+      return this.getConfig();
+    },
+    getSession() {
+      return session ? { ...session } : null;
+    },
+    async signUp(email, password) {
+      const { url, anonKey } = requireCfg();
+      const em = String(email || '').trim();
+      const pw = String(password || '');
+      if (!em || pw.length < 6) throw new Error('請輸入電郵及最少 6 位密碼');
+      const res = await doFetch(`${url}/auth/v1/signup`, {
+        method: 'POST',
+        headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: em, password: pw }),
+      });
+      if (!res.ok) throw new Error(await parseErr(res, '註冊失敗'));
+      const data = await res.json();
+      if (data.access_token && data.user?.id) {
+        session = {
+          accessToken: data.access_token,
+          refreshToken: data.refresh_token || '',
+          email: data.user.email || em,
+          userId: data.user.id,
+        };
+        sync_writeJson(store, sync_AUTH_KEY, session);
+        return { session: this.getSession(), needsConfirm: false };
+      }
+      return { session: null, needsConfirm: true };
+    },
+    async signIn(email, password) {
+      const { url, anonKey } = requireCfg();
+      const em = String(email || '').trim();
+      const pw = String(password || '');
+      if (!em || !pw) throw new Error('請輸入電郵及密碼');
+      const res = await doFetch(`${url}/auth/v1/token?grant_type=password`, {
+        method: 'POST',
+        headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: em, password: pw }),
+      });
+      if (!res.ok) throw new Error(await parseErr(res, '登入失敗，請檢查電郵或密碼'));
+      const data = await res.json();
+      if (!data.access_token || !data.user?.id) throw new Error('登入回應格式異常');
+      session = {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || '',
+        email: data.user.email || em,
+        userId: data.user.id,
+      };
+      sync_writeJson(store, sync_AUTH_KEY, session);
+      return this.getSession();
+    },
+    async signOut() {
+      const cur = session;
+      session = null;
+      sync_writeJson(store, sync_AUTH_KEY, null);
+      if (cur && cfg.url && cfg.anonKey) {
+        try {
+          await doFetch(`${cfg.url}/auth/v1/logout`, {
+            method: 'POST',
+            headers: { apikey: cfg.anonKey, Authorization: `Bearer ${cur.accessToken}` },
+          });
+        } catch { /* best effort */ }
+      }
+    },
+    async pushPrograms(model, payload) {
+      const { url, anonKey } = requireCfg();
+      const s = requireSession();
+      const body = {
+        user_id: s.userId,
+        model: String(model || '50FHII'),
+        payload,
+        updated_at: new Date().toISOString(),
+      };
+      const res = await doFetch(`${url}/rest/v1/user_programs?on_conflict=user_id,model`, {
+        method: 'POST',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${s.accessToken}`,
+          'Content-Type': 'application/json',
+          Prefer: 'resolution=merge-duplicates,return=minimal',
+        },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error(await parseErr(res, '上傳雲端失敗'));
+      return body.updated_at;
+    },
+    async pullPrograms(model) {
+      const { url, anonKey } = requireCfg();
+      const s = requireSession();
+      const q = `user_id=eq.${encodeURIComponent(s.userId)}&model=eq.${encodeURIComponent(String(model || '50FHII'))}&select=payload,updated_at`;
+      const res = await doFetch(`${url}/rest/v1/user_programs?${q}`, {
+        method: 'GET',
+        headers: {
+          apikey: anonKey,
+          Authorization: `Bearer ${s.accessToken}`,
+        },
+      });
+      if (!res.ok) throw new Error(await parseErr(res, '從雲端讀取失敗'));
+      const rows = await res.json();
+      if (!Array.isArray(rows) || !rows.length || !rows[0].payload) return null;
+      return rows[0].payload;
+    },
+  };
+}
+
+// ------------------------------------------------ UI Modal Controller
+function initSync(opts = {}) {
+  const appEl = opts.appEl || (typeof document !== 'undefined' ? (document.getElementById('app') || document.body) : null);
+  if (typeof document !== 'undefined' && document.head && !document.getElementById('sync-style')) {
+    const st = document.createElement('style');
+    st.id = 'sync-style';
+    st.textContent = SYNC_CSS;
+    document.head.appendChild(st);
+  }
+
+  const cloud = createCloudSyncClient();
+  let activeTab = 'cloud';
+  let pushTimer = null;
+
+  const modal = document.createElement('div');
+  modal.id = 'syncmodal';
+  modal.hidden = true;
+  modal.innerHTML = `
+    <div class="sync-card" role="dialog" aria-modal="true" aria-label="私密同步設定">
+      <div class="sync-hd">
+        <h4>私密同步（MacBook ⇄ iPad）</h4>
+        <button type="button" class="sync-btn" id="sync-close">關閉</button>
+      </div>
+      <div class="sync-tabs">
+        <button type="button" class="sync-tab on" id="sync-tab-cloud">雲端登入同步 (Supabase)</button>
+        <button type="button" class="sync-tab" id="sync-tab-vault">密碼加密連結（免帳號）</button>
+      </div>
+      <div id="sync-pane-cloud">
+        <details class="sync-det" id="sync-cfg-det">
+          <summary>Supabase 專案連線設定（URL / Anon Key）</summary>
+          <div class="sync-sec">
+            <p>貼上你嘅 Supabase Project URL 同 anon public key（只存喺本機瀏覽器；建表 SQL 見專案 <code>SUPABASE-SETUP.md</code>）。</p>
+            <div class="sync-row"><input id="sync-url" class="sync-in" type="url" placeholder="https://xxxx.supabase.co"></div>
+            <div class="sync-row"><input id="sync-key" class="sync-in" type="password" placeholder="anon public key"></div>
+            <div class="sync-row"><button type="button" class="sync-btn pri" id="sync-cfg-save">儲存連線設定</button></div>
+          </div>
+        </details>
+        <div class="sync-sec" id="sync-auth-out">
+          <h5>登入或註冊個人帳號</h5>
+          <p>每個帳號嘅 P1–P4 獨立加密保護，只有本人讀寫，MacBook 寫完 iPad 登入即同步。</p>
+          <div class="sync-row"><input id="sync-email" class="sync-in" type="email" placeholder="電郵地址" autocomplete="email"></div>
+          <div class="sync-row"><input id="sync-pw" class="sync-in" type="password" placeholder="密碼（最少 6 位）" autocomplete="current-password"></div>
+          <div class="sync-row">
+            <button type="button" class="sync-btn pri" id="sync-signin">登入</button>
+            <button type="button" class="sync-btn" id="sync-signup">註冊新帳號</button>
+          </div>
+        </div>
+        <div class="sync-sec" id="sync-auth-in" hidden>
+          <div class="sync-badge" id="sync-user-badge">已登入</div>
+          <p>雲端只保存你自己帳號嘅程式，有條網址嘅其他人完全睇唔到。</p>
+          <div class="sync-row">
+            <button type="button" class="sync-btn pri" id="sync-push">上傳到雲端</button>
+            <button type="button" class="sync-btn ok" id="sync-pull">從雲端載入</button>
+            <button type="button" class="sync-btn" id="sync-signout">登出</button>
+          </div>
+          <label class="t-chk"><input type="checkbox" id="sync-auto" checked> 編輯程式後自動同步上雲端</label>
+        </div>
+        <div class="sync-msg" id="sync-cloud-msg" role="status" aria-live="polite"></div>
+      </div>
+      <div id="sync-pane-vault" hidden>
+        <div class="sync-sec">
+          <h5>1. 喺 MacBook 加密 P1–P4（產生私密連結／短碼）</h5>
+          <p>用 AES-256-GCM 加密，冇密碼嘅人開條網址只會見到出廠 4 條公開程式。</p>
+          <div class="sync-row">
+            <input id="sync-pass-out" class="sync-in" type="password" placeholder="設定同步密碼（最少 4 字）">
+            <button type="button" class="sync-btn pri" id="sync-gen-link">產生同步連結</button>
+            <button type="button" class="sync-btn" id="sync-gen-code">複製短碼</button>
+          </div>
+          <textarea id="sync-out" class="sync-ta" readonly placeholder="加密連結／同步碼會出現喺呢度..."></textarea>
+        </div>
+        <div class="sync-sec">
+          <h5>2. 喺 iPad 解鎖載入私密程式</h5>
+          <p>開同步連結會自動填入；或者貼上短碼並輸入密碼解鎖，載入後只存喺你部 iPad 本機。</p>
+          <textarea id="sync-in" class="sync-ta" placeholder="貼上 FXV1... 同步碼或完整同步連結"></textarea>
+          <div class="sync-row">
+            <input id="sync-pass-in" class="sync-in" type="password" placeholder="輸入同步密碼">
+            <button type="button" class="sync-btn ok" id="sync-unlock">解鎖並載入 P1–P4</button>
+          </div>
+        </div>
+        <div class="sync-msg" id="sync-vault-msg" role="status" aria-live="polite"></div>
+      </div>
+    </div>`;
+  if (appEl) appEl.appendChild(modal);
+
+  const $ = id => (typeof document !== 'undefined' ? document.getElementById(id) : null);
+  const showMsg = (elId, text, kind = 'info') => {
+    const el = $(elId);
+    if (!el) return;
+    el.textContent = text || '';
+    el.className = text ? `sync-msg on ${kind}` : 'sync-msg';
+  };
+
+  const renderTabs = () => {
+    const cTab = $('sync-tab-cloud'), vTab = $('sync-tab-vault');
+    const cPane = $('sync-pane-cloud'), vPane = $('sync-pane-vault');
+    if (cTab) cTab.classList.toggle('on', activeTab === 'cloud');
+    if (vTab) vTab.classList.toggle('on', activeTab === 'vault');
+    if (cPane) cPane.hidden = activeTab !== 'cloud';
+    if (vPane) vPane.hidden = activeTab !== 'vault';
+  };
+
+  const renderCloudState = () => {
+    const cfg = cloud.getConfig();
+    const sess = cloud.getSession();
+    const urlEl = $('sync-url'), keyEl = $('sync-key'), autoEl = $('sync-auto');
+    if (urlEl && !urlEl.value) urlEl.value = cfg.url;
+    if (keyEl && !keyEl.value) keyEl.value = cfg.anonKey;
+    if (autoEl) autoEl.checked = cfg.autoSync;
+    const det = $('sync-cfg-det');
+    if (det) det.open = !(cfg.url && cfg.anonKey);
+    const outBox = $('sync-auth-out'), inBox = $('sync-auth-in'), badge = $('sync-user-badge');
+    if (outBox) outBox.hidden = !!sess;
+    if (inBox) inBox.hidden = !sess;
+    if (badge && sess) badge.textContent = `已登入：${sess.email}`;
+  };
+
+  const open = (tab) => {
+    if (tab === 'cloud' || tab === 'vault') activeTab = tab;
+    renderTabs();
+    renderCloudState();
+    modal.hidden = false;
+  };
+  const close = () => { modal.hidden = true; };
+  const isOpen = () => !modal.hidden;
+  const handleEscape = () => {
+    if (isOpen()) { close(); return true; }
+    return false;
+  };
+
+  const wire = (id, fn) => { const el = $(id); if (el) el.onclick = fn; };
+  wire('sync-close', close);
+  modal.addEventListener('click', e => { if (e && e.target === modal) close(); });
+  wire('sync-tab-cloud', () => { activeTab = 'cloud'; renderTabs(); });
+  wire('sync-tab-vault', () => { activeTab = 'vault'; renderTabs(); });
+
+  wire('sync-cfg-save', () => {
+    const url = $('sync-url')?.value || '';
+    const anonKey = $('sync-key')?.value || '';
+    cloud.setConfig({ url, anonKey });
+    renderCloudState();
+    showMsg('sync-cloud-msg', '已儲存 Supabase 連線設定。', 'ok');
+  });
+
+  wire('sync-signin', async () => {
+    showMsg('sync-cloud-msg', '登入中...', 'info');
+    try {
+      const s = await cloud.signIn($('sync-email')?.value, $('sync-pw')?.value);
+      renderCloudState();
+      showMsg('sync-cloud-msg', `已登入 ${s.email}，正檢查雲端程式...`, 'ok');
+      try {
+        const remote = await cloud.pullPrograms(opts.getModel?.());
+        if (remote && typeof opts.applyPayload === 'function') {
+          opts.applyPayload(remote, '雲端同步');
+          showMsg('sync-cloud-msg', `已登入 ${s.email} 並同步最新雲端 P1–P4！`, 'ok');
+        } else {
+          showMsg('sync-cloud-msg', `已登入 ${s.email}（雲端未有記錄，按「上傳到雲端」即可備份目前程式）。`, 'info');
+        }
+      } catch (e2) {
+        showMsg('sync-cloud-msg', `已登入 ${s.email}，但讀取雲端失敗：${e2.message}`, 'err');
+      }
+    } catch (e) {
+      showMsg('sync-cloud-msg', e.message || '登入失敗', 'err');
+    }
+  });
+
+  wire('sync-signup', async () => {
+    showMsg('sync-cloud-msg', '註冊中...', 'info');
+    try {
+      const r = await cloud.signUp($('sync-email')?.value, $('sync-pw')?.value);
+      renderCloudState();
+      showMsg('sync-cloud-msg', r.needsConfirm
+        ? '註冊成功！請先去電郵箱撳確認連結，再返嚟登入。'
+        : `註冊並已登入 ${r.session.email}！`, 'ok');
+    } catch (e) {
+      showMsg('sync-cloud-msg', e.message || '註冊失敗', 'err');
+    }
+  });
+
+  wire('sync-signout', async () => {
+    await cloud.signOut();
+    renderCloudState();
+    showMsg('sync-cloud-msg', '已登出。', 'info');
+  });
+
+  wire('sync-push', async () => {
+    showMsg('sync-cloud-msg', '上傳中...', 'info');
+    try {
+      const payload = opts.getPayload ? opts.getPayload() : null;
+      await cloud.pushPrograms(opts.getModel?.(), payload);
+      showMsg('sync-cloud-msg', `已上傳 P1–P4 到雲端（${new Date().toLocaleTimeString('en-GB')}）`, 'ok');
+    } catch (e) {
+      showMsg('sync-cloud-msg', e.message || '上傳失敗', 'err');
+    }
+  });
+
+  wire('sync-pull', async () => {
+    showMsg('sync-cloud-msg', '讀取雲端中...', 'info');
+    try {
+      const remote = await cloud.pullPrograms(opts.getModel?.());
+      if (!remote) return showMsg('sync-cloud-msg', '雲端暫時未有呢款計數機嘅程式備份。', 'info');
+      if (typeof opts.applyPayload === 'function') opts.applyPayload(remote, '雲端同步');
+      showMsg('sync-cloud-msg', '已從雲端載入你嘅 P1–P4 程式！', 'ok');
+    } catch (e) {
+      showMsg('sync-cloud-msg', e.message || '讀取失敗', 'err');
+    }
+  });
+
+  const autoEl = $('sync-auto');
+  if (autoEl) autoEl.onchange = () => { cloud.setConfig({ autoSync: !!autoEl.checked }); };
+
+  const copyText = (txt) => {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(txt);
+      }
+    } catch { /* ignore */ }
+  };
+
+  wire('sync-gen-link', async () => {
+    try {
+      const code = await encryptVault(opts.getPayload ? opts.getPayload() : null, $('sync-pass-out')?.value);
+      const base = typeof location !== 'undefined' && location.origin && location.origin !== 'null'
+        ? `${location.origin}${location.pathname}` : 'https://nixonchanmath.github.io/fx50x/';
+      const link = `${base}#vault=${code}`;
+      const out = $('sync-out');
+      if (out) out.value = link;
+      copyText(link);
+      showMsg('sync-vault-msg', '已產生並複製加密同步連結！用 AirDrop／WhatsApp 傳去自己 iPad 開啟再入密碼即可。', 'ok');
+    } catch (e) {
+      showMsg('sync-vault-msg', e.message || '加密失敗', 'err');
+    }
+  });
+
+  wire('sync-gen-code', async () => {
+    try {
+      const code = await encryptVault(opts.getPayload ? opts.getPayload() : null, $('sync-pass-out')?.value);
+      const out = $('sync-out');
+      if (out) out.value = code;
+      copyText(code);
+      showMsg('sync-vault-msg', '已複製加密短碼（FXV1...）！', 'ok');
+    } catch (e) {
+      showMsg('sync-vault-msg', e.message || '加密失敗', 'err');
+    }
+  });
+
+  wire('sync-unlock', async () => {
+    try {
+      const data = await decryptVault($('sync-in')?.value, $('sync-pass-in')?.value);
+      if (typeof opts.applyPayload === 'function') opts.applyPayload(data, '加密同步');
+      showMsg('sync-vault-msg', '解鎖成功！已載入你嘅 P1–P4 程式（可按復原還原舊程式）。', 'ok');
+    } catch (e) {
+      showMsg('sync-vault-msg', e.message || '解鎖失敗', 'err');
+    }
+  });
+
+  // Auto-detect `#vault=FXV1...` when opened via a private sync link on iPad
+  try {
+    const hashCode = typeof location !== 'undefined' ? extractVaultFromHash(location.hash) : null;
+    if (hashCode) {
+      const inBox = $('sync-in');
+      if (inBox) inBox.value = hashCode;
+      open('vault');
+      showMsg('sync-vault-msg', '偵測到私密同步連結，請輸入密碼解鎖載入 P1–P4。', 'info');
+      if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+        history.replaceState(null, '', location.pathname + location.search);
+      }
+    }
+  } catch { /* ignore */ }
+
+  const notifyProgramChange = () => {
+    const sess = cloud.getSession();
+    const cfg = cloud.getConfig();
+    if (!sess || !cfg.autoSync) return;
+    if (pushTimer) clearTimeout(pushTimer);
+    pushTimer = setTimeout(async () => {
+      try {
+        if (opts.getPayload) await cloud.pushPrograms(opts.getModel?.(), opts.getPayload());
+      } catch { /* silent background retry next edit */ }
+    }, 1200);
+    if (pushTimer && typeof pushTimer.unref === 'function') pushTimer.unref();
+  };
+
+  return { open, close, isOpen, handleEscape, notifyProgramChange, cloud };
+}
+
 // ui.mjs imports
 const dadd = add;
 const dsub = sub;
@@ -4853,6 +5493,7 @@ const runProgram = run;
 
 
 // fx-50FH II emulator — user interface (1:1 replica skin)
+
 
 
 
@@ -4904,7 +5545,7 @@ button:focus-visible,[role=button]:focus-visible,a:focus-visible{outline:3px sol
 body{margin:0;background:#20242b;font-family:"Helvetica Neue",Arial,"PingFang HK","Microsoft JhengHei",sans-serif;
  display:flex;justify-content:center;align-items:flex-start;min-height:100vh;padding:16px}
 #calc{--w:392px;width:var(--w);background:linear-gradient(#1a1c1f,#0d0e10);
- border-radius:26px;padding:7px 7px 12px;box-shadow:0 20px 50px #000a,0 0 0 1px #3a3f47;user-select:none}
+ border-radius:26px;padding:7px 7px 12px;box-shadow:0 20px 50px #000a,0 0 0 1px #3a3f47;-webkit-user-select:none;user-select:none;touch-action:manipulation}
 .face{background:linear-gradient(178deg,#f2f3f4 0%,#dcdee1 38%,#c9ccd0 62%,#b7babf 100%);
  border-radius:21px 21px 16px 16px;padding:13px 13px 8px;box-shadow:inset 0 1px 0 #fff8,0 1px 2px #0006}
 .brandrow{display:flex;justify-content:space-between;align-items:flex-start;margin:0 2px 7px}
@@ -5040,22 +5681,23 @@ body.model-arriving .model,body.model-arriving .pad{opacity:0}
 /* The real machine's keypad area is the same silver as the top of the face,
    not a black panel — see ../239-casio-fx-50FH-II-*.png. */
 .pad{background:linear-gradient(#c6c9ce 0%,#b9bcc2 55%,#a9adb4 100%);border-radius:14px;
- padding:11px 9px 13px;margin:0 -6px -4px;box-shadow:inset 0 1px 0 #ffffffb0,inset 0 -1px 0 #0003}
+ padding:11px 9px 13px;margin:0 -6px -4px;box-shadow:inset 0 1px 0 #ffffffb0,inset 0 -1px 0 #0003;touch-action:manipulation}
 .row{display:grid;gap:7px;margin-bottom:8px}
 .row.top{grid-template-columns:repeat(6,1fr);grid-template-rows:auto auto;align-items:end;row-gap:8px}
 .row.r6{grid-template-columns:repeat(6,1fr)}
 .row.r5{grid-template-columns:repeat(5,1fr)}
-.cell{display:flex;flex-direction:column;align-items:center;min-width:0}
+.cell{display:flex;flex-direction:column;align-items:center;min-width:0;touch-action:manipulation;cursor:pointer}
 .above{height:11px;display:flex;gap:3px;justify-content:center;align-items:center;font:700 7.5px/11px Arial;
- white-space:nowrap;overflow:visible;text-shadow:0 1px 0 #ffffff90}
+ white-space:nowrap;overflow:visible;text-shadow:0 1px 0 #ffffff90;pointer-events:none}
 /* label colours as printed on the silver face */
 .sh{color:#b3781a}.al{color:#c0303c}.ba{color:#128046}.cx{color:#7a3fb0}.st{color:#1f6cba}.pl{color:#2a2e34}
-.key{width:100%;height:27px;border:none;border-radius:6px/50%;color:#f2f4f6;font:700 12px/1 Arial;cursor:pointer;
+.key{position:relative;width:100%;height:27px;border:none;border-radius:6px/50%;color:#f2f4f6;font:700 12px/1 Arial;cursor:pointer;
  touch-action:manipulation;
  background:linear-gradient(#565e69 0%,#3d444d 45%,#2c323a 100%);
  box-shadow:0 2px 0 #0f1114,0 3px 6px #0008,inset 0 1px 0 #ffffff26;
  display:flex;align-items:center;justify-content:center;padding:0 2px}
-.key:active{transform:translateY(2px);box-shadow:0 0 0 #0f1114,inset 0 1px 3px #000a}
+.key::before{content:'';position:absolute;inset:-5px -3px}
+.key:active,.key.down{transform:translateY(2px);box-shadow:0 0 0 #0f1114,inset 0 1px 3px #000a;filter:brightness(1.18)}
 .key.sm{font-size:10px}
 /* On the machine the √ key is a radical whose bar runs across the key face;
    a bare "√" from the system font stops at the tick. */
@@ -5086,19 +5728,19 @@ body.model-arriving .model,body.model-arriving .pad{opacity:0}
    ▶ (U+25B6) in the colour emoji font, so on Nixon's iPad the left/right keys
    came out as blue emoji arrows while ▲ ▼ stayed black. No font fallback can
    touch a border, and all four now match each other exactly. */
-.replay b{position:absolute;padding:6px;z-index:2;cursor:pointer;font-size:0;line-height:0}
-.replay b::before{content:'';display:block;width:0;height:0;border:5px solid transparent}
-.replay b:active::before{opacity:.4}
+.replay b{position:absolute;width:30px;height:26px;display:flex;align-items:center;justify-content:center;
+ z-index:2;cursor:pointer;font-size:0;line-height:0;touch-action:manipulation}
+.replay b::before{content:'';display:block;width:0;height:0;border:5px solid transparent;transition:transform .08s}
+.replay b:active::before,.replay b.down::before{opacity:.4;transform:scale(.9)}
 .replay .rup::before{border-top:0;border-bottom:7px solid #3f444b}
 .replay .rdn::before{border-bottom:0;border-top:7px solid #3f444b}
 .replay .rlf::before{border-left:0;border-right:7px solid #3f444b}
 .replay .rrt::before{border-right:0;border-left:7px solid #3f444b}
-/* The rim is a narrow ring and the four arrows sit INSIDE it, on the flat
-   disc, clear of the REPLAY label (Nixon, 2026-09-17, second pass). */
-.rup{top:5px;left:50%;transform:translateX(-50%)}
-.rdn{bottom:5px;left:50%;transform:translateX(-50%)}
-.rlf{left:4px;top:50%;transform:translateY(-50%)}
-.rrt{right:4px;top:50%;transform:translateY(-50%)}
+/* Generous touch quadrants around the rim so iPad fingers hit cleanly */
+.rup{top:0;left:50%;transform:translateX(-50%)}
+.rdn{bottom:0;left:50%;transform:translateX(-50%)}
+.rlf{left:0;top:50%;transform:translateY(-50%);width:26px;height:30px}
+.rrt{right:0;top:50%;transform:translateY(-50%);width:26px;height:30px}
 .hint{color:#8b9098;font:12px/1.5 Arial;text-align:center;max-width:390px;margin:12px auto 0}
 .ver{color:#6a707a;font:11px/1.5 "SF Mono",Menlo,Consolas,monospace;text-align:center;
  margin:8px auto 0;user-select:text}
@@ -5343,6 +5985,7 @@ function saveProgs() {
       : '⚠ 呢個瀏覽器唔畀存 — 請用「匯出檔案」保存';
     el.style.color = ok ? '#7fb98f' : '#e7a33e';
   }
+  if (syncCtrl) syncCtrl.notifyProgramChange();
 }
 
 const KEYMAP = {};
@@ -5360,8 +6003,10 @@ function fitWidth() {
   left.style.transform = '';
   fit.style.width = ''; fit.style.height = '';
   const room = (document.documentElement && document.documentElement.clientWidth || 0) - 32;
-  if (!(room > 0) || room >= CALC_W) return;
-  const k = room / CALC_W;
+  if (!(room > 0)) return;
+  const wanted = (teachCtrl && teachCtrl.prefs && teachCtrl.prefs.scale) || 1;
+  const k = Math.min(wanted, room / CALC_W);
+  if (Math.abs(k - 1) < 0.005) return;
   left.style.transform = `scale(${k})`;
   fit.style.width = `${CALC_W * k}px`;
   fit.style.height = `${(left.offsetHeight || 0) * k}px`;
@@ -5369,6 +6014,7 @@ function fitWidth() {
 
 // -------------------------------------------------------------------- DOM
 let teachCtrl = null;
+let syncCtrl = null;
 let coachState = { open: false, data: null, step: 0, timer: null };
 
 function buildDOM() {
@@ -5436,12 +6082,31 @@ function buildDOM() {
       if (ed && ed.classList.contains('on')) closeEditor();
       else openEditor();
     },
+    onOpenSync: () => { if (syncCtrl) syncCtrl.open(); },
+    onScaleChange: () => fitWidth(),
     onPressKey: id => press(id),
     formatBaseValue: (v, base) => {
       try { return formatBase(baseValueToInt32(v), base || 'DEC'); }
       catch { return 'Math ERROR'; }
     },
     getDefaultShortcuts: () => (IS_3650 ? PHYS : STANDARD_KEYS),
+  });
+  syncCtrl = initSync({
+    appEl: app,
+    getModel: () => MODEL,
+    getPayload: () => ({ fx: MODEL, progs: S.progs.slice(), pmodes: S.pmodes.slice(), updatedAt: new Date().toISOString() }),
+    applyPayload: (data, label) => {
+      const progs = (data.progs || []).slice(0, 4).map(p => normalize(String(p || '')));
+      const pmodes = (data.pmodes || []).slice(0, 4).map(m => (MODE_READY[m] ? m : 'COMP'));
+      while (progs.length < 4) progs.push('');
+      while (pmodes.length < 4) pmodes.push('COMP');
+      const total = progs.reduce((n, p) => n + byteCount(p), 0);
+      if (total > PROGRAM_BYTES) throw new Error(`同步程式共 ${total} bytes，超出 ${MODEL_NAME} 上限 ${PROGRAM_BYTES} bytes`);
+      if (S.run) endRun();
+      const prev = programSnapshot();
+      S.progs = progs; S.pmodes = pmodes;
+      saveProgs(); syncEditor(); rememberProgramReplacement(prev, label || '私密同步'); render();
+    },
   });
   bindModelRub(document.getElementById('model-switch'));
   bindSolarCover(document.getElementById('solar-brand-toggle'));
@@ -5460,8 +6125,21 @@ function buildDOM() {
         w.querySelectorAll('b').forEach(b => {
           b.style.touchAction = 'manipulation'; b.setAttribute('role','button'); b.setAttribute('tabindex','0');
           b.setAttribute('aria-label', 'REPLAY ' + ({UP:'上',DOWN:'下',LEFT:'左',RIGHT:'右'}[b.dataset.k]));
+          let rtapped = false;
+          const flashDown = () => {
+            b.classList.add('down');
+            setTimeout(() => b.classList.remove('down'), 150);
+          };
           b.addEventListener('mousedown', e => { if (e && e.preventDefault) e.preventDefault(); });
-          b.onclick = () => { press(b.dataset.k); if (!keyboardNavigation && b.blur) b.blur(); };
+          b.addEventListener('pointerdown', e => {
+            if (e && e.isPrimary === false) return;
+            if (e && e.preventDefault) e.preventDefault();
+            keyboardNavigation = false;
+            rtapped = true; flashDown(); press(b.dataset.k);
+            if (b.blur) b.blur();
+            setTimeout(() => { rtapped = false; }, 500);
+          });
+          b.onclick = () => { if (!rtapped) { flashDown(); press(b.dataset.k); } if (!keyboardNavigation && b.blur) b.blur(); };
           b.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); press(b.dataset.k); } };
         });
         rd.appendChild(w);
@@ -5492,16 +6170,29 @@ function buildDOM() {
       // from stranding DOM focus on a keypad button (otherwise a subsequent
       // physical Enter key double-fires the last clicked key like AC).
       let tapped = false;
-      btn.addEventListener('mousedown', e => { if (e && e.preventDefault) e.preventDefault(); });
-      btn.addEventListener('pointerdown', e => {
+      const flashKey = () => {
+        btn.classList.add('down');
+        setTimeout(() => btn.classList.remove('down'), 150);
+      };
+      const firePointer = (e) => {
+        if (e && e.isPrimary === false) return;
         if (e && e.preventDefault) e.preventDefault();
         keyboardNavigation = false;
-        tapped = true; press(k.id);
+        tapped = true; flashKey(); press(k.id);
         if (btn.blur) btn.blur();
         setTimeout(() => { tapped = false; }, 500);
+      };
+      btn.addEventListener('mousedown', e => { if (e && e.preventDefault) e.preventDefault(); });
+      btn.addEventListener('pointerdown', e => {
+        if (e && e.stopPropagation) e.stopPropagation();
+        firePointer(e);
+      });
+      cell.addEventListener('mousedown', e => { if (e && e.preventDefault) e.preventDefault(); });
+      cell.addEventListener('pointerdown', e => {
+        if (e && e.target !== btn) firePointer(e);
       });
       btn.addEventListener('click', () => {
-        if (!tapped) press(k.id);
+        if (!tapped) { flashKey(); press(k.id); }
         if (!keyboardNavigation && btn.blur) btn.blur();
       });
       btn.addEventListener('keydown', e => {
@@ -5516,6 +6207,7 @@ function buildDOM() {
   document.addEventListener('keydown', e => {
     if (e.key === 'Tab') { keyboardNavigation = true; return; }
     if (e.key === 'Escape') {
+      if (syncCtrl && syncCtrl.handleEscape()) { e.preventDefault(); return; }
       if (teachCtrl && teachCtrl.handleEscape()) { e.preventDefault(); return; }
       if (coachState.open) { closeCoach(); e.preventDefault(); return; }
     }
@@ -5699,6 +6391,7 @@ function buildEditor(parent) {
       <span style="flex:1"></span>
       <button class="sec" id="eundoimport" hidden>復原上次更改</button>
       <button class="sec" id="erst">載入四槽教學組合</button>
+      <button class="sec" id="esync">私密同步</button>
       <button class="sec" id="eexp">匯出檔案</button>
       <button class="sec" id="eimp">匯入檔案</button>
       <input id="efile" type="file" accept=".json,application/json" style="display:none">
@@ -5831,6 +6524,7 @@ function buildEditor(parent) {
   // Export / import: the browser's own storage is wiped by "clear site data",
   // and iPad Safari often refuses it altogether for a file:// page. A JSON file
   // is the copy that survives, and it moves programs between computer and iPad.
+  ed.querySelector('#esync').onclick = () => { if (syncCtrl) syncCtrl.open(); };
   ed.querySelector('#eexp').onclick = () => {
     const data = JSON.stringify({ fx: MODEL, progs: S.progs, pmodes: S.pmodes }, null, 1);
     const a = document.createElement('a');
@@ -7682,7 +8376,7 @@ if (typeof window.addEventListener === 'function') {
 // programs against the packaged bundle, not just against the sources.
 window.fx = { S, press, startRun, openEditor, normalize, byteCount, editorKey, fmlaTitle, toCells, CSS,
   compile, runProgram, calc, Ctx, fmtResult, toDms, dotRows, prepareProgramImport, applyProgramImport, stageProgramImport,
-  teach: teachCtrl, openCoach, closeCoach };
+  teach: teachCtrl, sync: syncCtrl, openCoach, closeCoach };
 
 </script>
 </body>
