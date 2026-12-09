@@ -4865,9 +4865,10 @@ function initTeach(opts = {}) {
 
 const sync_CFG_KEY = 'fx50.cloud.cfg.v1';
 const sync_AUTH_KEY = 'fx50.cloud.auth.v1';
-// Optional pre-configured Supabase project (leave empty to configure in UI)
-const sync_DEFAULT_URL = '';
-const sync_DEFAULT_KEY = '';
+// Pre-configured Supabase project (publishable key is safe for browser clients;
+// access to user_programs is enforced per-user by Postgres RLS).
+const sync_DEFAULT_URL = 'https://ylcwdjfjplspybwewdse.supabase.co';
+const sync_DEFAULT_KEY = 'sb_publishable_VKY53Ydxcq0B0fidwYuZIg_mx6XYO6U';
 
 const SYNC_CSS = `
 #syncmodal{position:fixed;inset:0;z-index:70;background:#0009;display:flex;align-items:center;justify-content:center;padding:16px}
@@ -5079,6 +5080,41 @@ function createCloudSyncClient(storage, fetchImpl) {
     }
   };
 
+  const refreshIfNeeded = async () => {
+    if (!session || !session.refreshToken) return false;
+    const { url, anonKey } = requireCfg();
+    const res = await doFetch(`${url}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: { apikey: anonKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: session.refreshToken }),
+    });
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data.access_token || !data.user?.id) return false;
+    session = {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || session.refreshToken,
+      email: data.user.email || session.email,
+      userId: data.user.id,
+    };
+    sync_writeJson(store, sync_AUTH_KEY, session);
+    return true;
+  };
+
+  const authFetch = async (path, init = {}) => {
+    const { url, anonKey } = requireCfg();
+    const s = requireSession();
+    const send = tok => doFetch(`${url}${path}`, {
+      ...init,
+      headers: { apikey: anonKey, Authorization: `Bearer ${tok}`, ...(init.headers || {}) },
+    });
+    let res = await send(s.accessToken);
+    if (res.status === 401 && await refreshIfNeeded()) {
+      res = await send(session.accessToken);
+    }
+    return res;
+  };
+
   return {
     getConfig() {
       return {
@@ -5159,7 +5195,6 @@ function createCloudSyncClient(storage, fetchImpl) {
       }
     },
     async pushPrograms(model, payload) {
-      const { url, anonKey } = requireCfg();
       const s = requireSession();
       const body = {
         user_id: s.userId,
@@ -5167,11 +5202,9 @@ function createCloudSyncClient(storage, fetchImpl) {
         payload,
         updated_at: new Date().toISOString(),
       };
-      const res = await doFetch(`${url}/rest/v1/user_programs?on_conflict=user_id,model`, {
+      const res = await authFetch('/rest/v1/user_programs?on_conflict=user_id,model', {
         method: 'POST',
         headers: {
-          apikey: anonKey,
-          Authorization: `Bearer ${s.accessToken}`,
           'Content-Type': 'application/json',
           Prefer: 'resolution=merge-duplicates,return=minimal',
         },
@@ -5181,16 +5214,9 @@ function createCloudSyncClient(storage, fetchImpl) {
       return body.updated_at;
     },
     async pullPrograms(model) {
-      const { url, anonKey } = requireCfg();
       const s = requireSession();
       const q = `user_id=eq.${encodeURIComponent(s.userId)}&model=eq.${encodeURIComponent(String(model || '50FHII'))}&select=payload,updated_at`;
-      const res = await doFetch(`${url}/rest/v1/user_programs?${q}`, {
-        method: 'GET',
-        headers: {
-          apikey: anonKey,
-          Authorization: `Bearer ${s.accessToken}`,
-        },
-      });
+      const res = await authFetch(`/rest/v1/user_programs?${q}`, { method: 'GET' });
       if (!res.ok) throw new Error(await parseErr(res, '從雲端讀取失敗'));
       const rows = await res.json();
       if (!Array.isArray(rows) || !rows.length || !rows[0].payload) return null;
